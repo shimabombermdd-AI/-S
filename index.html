@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>市場価格調整・解約控除 自動計算（S生命 / 試作）</title>
+  <style>
+    /* ✅ はみ出し対策 */
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans JP", sans-serif; margin: 24px; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1080px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 14px; background: #fff; }
+    .card h2 { font-size: 16px; margin: 0 0 10px; }
+
+    label { display: grid; grid-template-columns: 1fr 190px; gap: 10px; align-items: center; margin: 8px 0; }
+    input, select {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      font-size: 14px;
+      background:#fff;
+      min-width: 0;
+    }
+    .mono { font-variant-numeric: tabular-nums; }
+    .note { color:#555; font-size: 12px; line-height: 1.6; margin-top: 8px; }
+    .big { font-size: 18px; font-weight: 700; margin: 8px 0; }
+    .row { display:flex; gap:10px; flex-wrap: wrap; margin-top: 10px; }
+    button { padding:10px 12px; border:1px solid #888; background:#fff; border-radius:10px; cursor:pointer; }
+    .seg { display:flex; gap:8px; flex-wrap: wrap; }
+    .seg button { border-radius: 999px; padding: 8px 12px; }
+    .seg button.active { background:#111; color:#fff; border-color:#111; }
+
+    .card.auto { background: #fff3f3; border-color: #f2b6b6; }
+    .card.auto input[readonly] { background: #ffe8e8; border-color: #f2b6b6; }
+
+    /* USD時だけ表示 */
+    .usd-only { display:none; }
+    .usd .usd-only { display:grid; }
+
+    @media (max-width: 900px) {
+      body { margin: 16px; }
+      .grid { grid-template-columns: 1fr; max-width: 720px; }
+      label { grid-template-columns: 1fr; }
+      label > input, label > select { margin-top: 6px; }
+      .seg { gap: 10px; }
+      button { width: auto; }
+    }
+    @media (max-width: 420px) {
+      h1 { font-size: 18px; }
+      .card { padding: 12px; }
+      button { width: 100%; }
+      .seg button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <h1>市場価格調整・解約控除 自動計算（S生命 / 試作）</h1>
+
+  <div class="grid">
+    <div class="card">
+      <h2>通貨</h2>
+      <div class="seg" role="group" aria-label="通貨選択">
+        <button id="btnJPY" class="active" type="button">日本円建（JPY）</button>
+        <button id="btnUSD" type="button">米ドル建（USD）</button>
+      </div>
+      <p class="note">
+        通貨は「表示フォーマット」＋「適用月数テーブル（米ドル建/日本円建列）」を切り替えます。<br/>
+        ※金額の換算（為替変換）は返戻率（円換算）・返戻金（円換算）の表示にのみ使用します。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>日付入力（解約控除の自動計算）</h2>
+      <label>契約日
+        <input id="contractDate" type="date" class="mono" />
+      </label>
+      <label>計算基準日（解約日/減額日）
+        <input id="baseDate" type="date" class="mono" />
+      </label>
+      <label>月数の端数処理
+        <select id="monthRule">
+          <option value="floor">満月（切捨て）</option>
+          <!-- ✅② デフォルトを切上げに -->
+          <option value="ceil" selected>1日でも超えたら1ヶ月（切上げ）</option>
+        </select>
+      </label>
+      <p class="note">
+        経過月数は「契約日→基準日」の差分で算出し、解約控除率（早期解約ペナルティ）に使用します。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>加入時情報</h2>
+
+      <label id="premiumLabel">一時払入金額
+        <input id="premium" class="mono money-input" inputmode="numeric" autocomplete="off" value="10,000,000" />
+      </label>
+
+      <label id="baseAmountLabel">基本保険金額（解約控除の基礎）
+        <input id="baseAmount" class="mono money-input" inputmode="numeric" autocomplete="off" value="10,000,000" />
+      </label>
+
+      <label class="usd-only">為替レート（円/ドル）※自動
+        <input id="entryFx" class="mono" type="text" readonly value="155.00" />
+      </label>
+
+      <label>加入時 指標金利（%）
+        <input id="entryRatePct" class="mono" type="number" value="2.63" step="0.01" />
+      </label>
+      <label>利率適用期間（年）
+        <input id="termYears" class="mono" type="number" value="30" step="1" />
+      </label>
+      <p class="note">
+        市場価格調整は「加入時金利」と「解約時金利」の差で算出します。解約控除（ペナルティ）は金利に関係なく別途差し引きます。<br/>
+        USD選択時は、加入時為替（円/ドル）= 一時払入金額（円）÷ 基本保険金額（ドル）で自動算出します。<br/>
+        JPY選択時は「一時払入金額＝基本保険金額」として扱います（入力も連動）。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>解約時情報</h2>
+
+      <label id="reserveLabel">積立金額（設計書記載）
+        <input id="reserve" class="mono money-input" inputmode="numeric" autocomplete="off" value="10,150,000" />
+      </label>
+
+      <label>解約時 指標金利（%）
+        <input id="surrRatePct" class="mono" type="number" value="3.17" step="0.01" />
+      </label>
+
+      <label>解約控除率（%）※自動算出
+        <input id="surrChargePct" class="mono" type="text" readonly />
+      </label>
+
+      <label>手入力で上書き（%）
+        <input id="surrChargeOverridePct" class="mono" type="number" placeholder="空欄なら自動値を使用" step="0.01" />
+      </label>
+
+      <label>解約時の調整率（%）※通常0
+        <input id="extraAdjPct" class="mono" type="number" value="0.0" step="0.01" />
+      </label>
+
+      <label class="usd-only">解約時 為替レート（円/ドル）
+        <input id="surrFx" class="mono" type="number" value="155.00" step="0.01" />
+      </label>
+
+      <p class="note">
+        解約控除率（区分I）は経過年数に応じて自動算出（10年以上は0%）。<br/>
+        例外がある場合のみ「上書き」を入力してください。
+      </p>
+    </div>
+
+    <div class="card auto">
+      <h2>自動計算（薄赤＝自動出力）</h2>
+      <label>経過月数
+        <input id="elapsedMonths" class="mono" type="text" readonly />
+      </label>
+      <label>残存月数
+        <input id="remainMonths" class="mono" type="text" readonly />
+      </label>
+      <label>適用月数（通貨別テーブル参照）
+        <input id="applyMonths" class="mono" type="text" readonly />
+      </label>
+      <label>市場価格調整率（%）※マイナス可
+        <input id="mprPct" class="mono" type="text" readonly />
+      </label>
+      <label>市場価調整後 積立金
+        <input id="adjReserve" class="mono" type="text" readonly />
+      </label>
+      <label>解約控除額（早期解約ペナルティ）
+        <input id="chargeAmt" class="mono" type="text" readonly />
+      </label>
+    </div>
+
+    <div class="card auto">
+      <h2>結果</h2>
+
+      <div class="big mono" id="refundText">解約返戻金：—</div>
+      <div class="mono" id="refundJPYText" style="display:none;">解約返戻金（円換算）：—</div>
+
+      <div class="mono" id="refundRateText">解約返戻率：—</div>
+      <div class="mono" id="refundRateJPYText" style="display:none;">解約返戻率（円換算）：—</div>
+
+      <div class="row">
+        <button id="recalc" type="button">再計算</button>
+        <button id="fillSample" type="button">サンプル値に戻す</button>
+        <button id="todayBase" type="button">基準日を今日にする</button>
+      </div>
+
+      <p class="note">
+        市場価格調整率 = 1 − ((1+加入時金利)/(1+解約時金利))^(適用月数/12)（マイナス可）<br/>
+        市場価調整後積立金 = 積立金額 × (1 − 市場価格調整率 − 解約時の調整率)<br/>
+        解約控除額 = 基本保険金額 × 解約控除率（早期解約ペナルティ：金利に関係なく差し引く）
+      </p>
+    </div>
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // ====== 金額入力：カンマ区切り表示 ======
+  function parseMoney(str) {
+    if (typeof str !== "string") return Number(str) || 0;
+    const cleaned = str.replace(/,/g, "").trim();
+    const n = Number(cleaned);
+    return isFinite(n) ? n : 0;
+  }
+  function formatMoneyInput(el) {
+    const n = parseMoney(el.value);
+    el.value = Math.round(n).toLocaleString("ja-JP");
+  }
+
+  // ====== 通貨 ======
+  let currency = "JPY"; // "JPY" or "USD"
+  function setCurrency(c) {
+    currency = c;
+    $("btnJPY").classList.toggle("active", c === "JPY");
+    $("btnUSD").classList.toggle("active", c === "USD");
+
+    document.body.classList.toggle("usd", c === "USD");
+
+    if (c === "USD") {
+      $("premiumLabel").childNodes[0].textContent = "一時払入金額（円）";
+      $("baseAmountLabel").childNodes[0].textContent = "基本保険金額（ドル）";
+      $("reserveLabel").childNodes[0].textContent = "積立金額（ドル）";
+    } else {
+      $("premiumLabel").childNodes[0].textContent = "一時払入金額";
+      $("baseAmountLabel").childNodes[0].textContent = "基本保険金額（解約控除の基礎）";
+      $("reserveLabel").childNodes[0].textContent = "積立金額（設計書記載）";
+
+      /* ✅③ JPY時は一時払＝基本保険金額として入力も合わせる */
+      $("baseAmount").value = $("premium").value;
+      formatMoneyInput($("baseAmount"));
+    }
+
+    recalc();
+  }
+
+  // ====== 残存月数→適用月数テーブル ======
+  const APPLY_MONTHS = {
+    USD: [
+      null,
+      1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,
+      37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,
+      61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,
+      91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,
+      121,121,121,121,122,122,122,123,123,123,123,124,124,124,125,125,125,126,126,126,126,127,127,127,128,128,128,129,129,129,
+      129,130,130,130,131,131,131,132,132,132,132,133,133,133,134,134,134,135,135,135,135,136,136,136,137,137,137,138,138,138,
+      138,139,139,139,140,140,140,141,141,141,141,142,142,142,143,143,143,144,144,144,144,145,145,145,146,146,146,147,147,147,
+      147,148,148,148,149,149,149,150,150,150,150,151,151,151,152,152,152,153,153,153,153,154,154,154,155,155,155,156,156,156,
+      156,157,157,157,158,158,158,159,159,159,159,160,160,160,161,161,161,162,162,162,162,163,163,163,164,164,164,165,165,165,
+      165,166,166,166,167,167,167,168,168,168,168,169,169,169,170,170,170,171,171,171,171,172,172,172,173,173,173,174,174,174,
+      174,175,175,175,176,176,176,177,177,177,177,178,178,178,179,179,179,180,180,180,180,181,181,181,182,182,182,183,183,183,
+      183,184,184,184,185,185,185,186,186,186,186,187,187,187,188,188,188,189,189,189,189,190,190,190,191,191,191,192,192,192,
+      192
+    ],
+    JPY: [
+      null, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+      36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+      72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+      108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 122, 123, 123, 124, 125, 125, 126, 126, 127, 128, 128, 129, 129, 130, 131, 131, 132, 132, 133, 134, 134,
+      135, 135, 136, 137, 137, 138, 138, 139, 140, 140, 141, 141, 142, 143, 143, 144, 144, 145, 146, 146, 147, 147, 148, 149, 149, 150, 150, 151, 152, 152, 153, 153, 154, 155, 155, 156,
+      156, 157, 158, 158, 159, 159, 160, 161, 161, 162, 162, 163, 164, 164, 165, 165, 166, 167, 167, 168, 168, 169, 170, 170, 171, 171, 172, 173, 173, 174, 174, 175, 176, 176, 177, 177,
+      178, 179, 179, 180, 180, 181, 182, 182, 183, 183, 184, 185, 185, 186, 186, 187, 188, 188, 189, 189, 190, 191, 191, 192, 192, 193, 194, 194, 195, 195, 196, 197, 197, 198, 198, 199,
+      200, 200, 201, 201, 202, 203, 203, 204, 204, 205, 206, 206, 207, 207, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 215, 215, 216, 216, 217, 218, 218, 219, 219, 220, 221,
+      221, 222, 222, 223, 224, 224, 225, 225, 226, 227, 227, 228, 228, 229, 230, 230, 231, 231, 232, 233, 233, 234, 234, 235, 236, 236, 237, 237, 238, 239, 239, 240, 240, 241, 242, 242,
+      243, 243, 244, 245, 245, 246, 246, 247, 248, 248, 249, 249, 250, 251, 251, 252, 252, 253, 254, 254, 255, 255, 256, 257, 257, 258, 258, 259, 260, 260, 261, 261, 262, 263, 263, 264,
+      264
+    ]
+  };
+
+  // ====== 区分I 解約控除率 ======
+  const CHARGE_RATE_BY_YEAR_BAND = [
+    { minM:   0, maxM:  12, rate: 0.060 },
+    { minM:  12, maxM:  24, rate: 0.054 },
+    { minM:  24, maxM:  36, rate: 0.048 },
+    { minM:  36, maxM:  48, rate: 0.042 },
+    { minM:  48, maxM:  60, rate: 0.036 },
+    { minM:  60, maxM:  72, rate: 0.030 },
+    { minM:  72, maxM:  84, rate: 0.024 },
+    { minM:  84, maxM:  96, rate: 0.018 },
+    { minM:  96, maxM: 108, rate: 0.012 },
+    { minM: 108, maxM: 120, rate: 0.006 },
+  ];
+  function getChargeRateFromElapsedMonths(elapsedMonths) {
+    if (!isFinite(elapsedMonths) || elapsedMonths < 0) return 0;
+    if (elapsedMonths >= 120) return 0;
+    for (const b of CHARGE_RATE_BY_YEAR_BAND) {
+      if (elapsedMonths >= b.minM && elapsedMonths < b.maxM) return b.rate;
+    }
+    return 0;
+  }
+
+  // ====== 日付差分（月数） ======
+  function diffMonths(contractDate, baseDate, rule) {
+    if (!(contractDate instanceof Date) || isNaN(contractDate)) return NaN;
+    if (!(baseDate instanceof Date) || isNaN(baseDate)) return NaN;
+
+    const y1 = contractDate.getFullYear(), m1 = contractDate.getMonth(), d1 = contractDate.getDate();
+    const y2 = baseDate.getFullYear(), m2 = baseDate.getMonth(), d2 = baseDate.getDate();
+
+    let months = (y2 - y1) * 12 + (m2 - m1);
+
+    if (rule === "floor") {
+      if (d2 < d1) months -= 1;
+      return months;
+    } else {
+      const floorMonths = diffMonths(contractDate, baseDate, "floor");
+      const anchor = new Date(contractDate);
+      anchor.setMonth(anchor.getMonth() + floorMonths);
+      const hasRemainder = baseDate.getTime() > anchor.getTime();
+      return floorMonths + (hasRemainder ? 1 : 0);
+    }
+  }
+
+  // ====== 表示フォーマット ======
+  function moneyFmt(n) {
+    if (!isFinite(n)) return "";
+    const nf = new Intl.NumberFormat("ja-JP", {
+      style: "currency",
+      currency: currency,
+      currencyDisplay: "symbol",
+      maximumFractionDigits: 0
+    });
+    return nf.format(Math.round(n));
+  }
+  function moneyFmtJPY(n) {
+    if (!isFinite(n)) return "";
+    const nf = new Intl.NumberFormat("ja-JP", {
+      style: "currency",
+      currency: "JPY",
+      currencyDisplay: "symbol",
+      maximumFractionDigits: 0
+    });
+    return nf.format(Math.round(n));
+  }
+  function numFmt(n, d=2) {
+    if (!isFinite(n)) return "";
+    return Number(n).toFixed(d);
+  }
+
+  function getApplyMonthsFromTable(remainMonths) {
+    const rm = Math.max(0, Math.min(360, Math.round(remainMonths)));
+    if (rm < 1) return 0;
+    const t = (currency === "USD") ? APPLY_MONTHS.USD : APPLY_MONTHS.JPY;
+    return t[rm] ?? 0;
+  }
+
+  function recalc() {
+    /* ✅③ JPY時：一時払＝基本保険金額（入力連動） */
+    if (currency === "JPY") {
+      $("baseAmount").value = $("premium").value;
+    }
+
+    const premiumRaw = parseMoney($("premium").value);
+    const baseAmount = parseMoney($("baseAmount").value);
+    const reserve = parseMoney($("reserve").value);
+
+    const entryRate = Number($("entryRatePct").value) / 100;
+    const termYears = Number($("termYears").value);
+
+    const surrRate = Number($("surrRatePct").value) / 100;
+    const extraAdj = Number($("extraAdjPct").value) / 100;
+
+    const cd = $("contractDate").value ? new Date($("contractDate").value) : null;
+    const bd = $("baseDate").value ? new Date($("baseDate").value) : null;
+    const rule = $("monthRule").value;
+
+    const elapsedMonths = (cd && bd) ? diffMonths(cd, bd, rule) : NaN;
+
+    const remainMonths = (isFinite(elapsedMonths))
+      ? (termYears * 12 - elapsedMonths)
+      : NaN;
+
+    const applyMonths = isFinite(remainMonths) ? getApplyMonthsFromTable(remainMonths) : NaN;
+
+    const autoChargeRate = isFinite(elapsedMonths) ? getChargeRateFromElapsedMonths(elapsedMonths) : 0;
+    const overridePct = $("surrChargeOverridePct").value;
+    const chargeRate = (overridePct !== "" && isFinite(Number(overridePct)))
+      ? Number(overridePct) / 100
+      : autoChargeRate;
+
+    $("surrChargePct").value = numFmt(chargeRate * 100, 2);
+
+    let entryFx = NaN;
+    if (currency === "USD") {
+      entryFx = (baseAmount > 0) ? (premiumRaw / baseAmount) : NaN;
+      $("entryFx").value = isFinite(entryFx) ? numFmt(entryFx, 2) : "";
+    }
+
+    let mpr = 1 - Math.pow((1 + entryRate) / (1 + surrRate), (applyMonths / 12));
+    if (!isFinite(mpr)) mpr = 0;
+
+    const mprFinal = mpr + extraAdj;
+    const adjReserve = reserve * (1 - mprFinal);
+
+    const chargeAmt = baseAmount * chargeRate;
+
+    const refund = Math.max(0, adjReserve - chargeAmt);
+
+    // 返戻率
+    let refundRateUSD = NaN;
+    let refundRateJPY = NaN;
+
+    if (currency === "USD") {
+      const premiumJPY = premiumRaw;
+      const premiumUSD = (isFinite(entryFx) && entryFx > 0) ? (premiumJPY / entryFx) : NaN;
+
+      refundRateUSD = (premiumUSD > 0) ? refund / premiumUSD : NaN;
+
+      const surrFx = Number($("surrFx").value);
+      if (premiumJPY > 0 && isFinite(surrFx) && surrFx > 0) {
+        refundRateJPY = (refund * surrFx) / premiumJPY;
+      }
+
+      $("refundRateJPYText").style.display = "block";
+      $("refundRateJPYText").textContent = `解約返戻率（円換算）：${numFmt(refundRateJPY * 100, 1)} %`;
+      $("refundRateText").textContent = `解約返戻率（USD）：${numFmt(refundRateUSD * 100, 1)} %`;
+
+      const refundJPY = (isFinite(surrFx) && surrFx > 0) ? refund * surrFx : NaN;
+      $("refundJPYText").style.display = "block";
+      $("refundJPYText").textContent = `解約返戻金（円換算）：${moneyFmtJPY(refundJPY)}`;
+    } else {
+      const premium = premiumRaw;
+      const refundRate = (premium > 0) ? refund / premium : NaN;
+
+      $("refundJPYText").style.display = "none";
+      $("refundRateJPYText").style.display = "none";
+      $("refundRateText").textContent = `解約返戻率：${numFmt(refundRate * 100, 1)} %`;
+    }
+
+    $("elapsedMonths").value = isFinite(elapsedMonths) ? numFmt(elapsedMonths, 0) : "";
+    $("remainMonths").value = isFinite(remainMonths) ? numFmt(remainMonths, 0) : "";
+    $("applyMonths").value = isFinite(applyMonths) ? numFmt(applyMonths, 0) : "";
+    $("mprPct").value = numFmt(mprFinal * 100, 2);
+    $("adjReserve").value = moneyFmt(adjReserve);
+    $("chargeAmt").value = moneyFmt(chargeAmt);
+
+    $("refundText").textContent = `解約返戻金：${moneyFmt(refund)}`;
+  }
+
+  function fillSample() {
+    $("premium").value = "10,000,000";
+    $("baseAmount").value = "10,000,000";
+    $("reserve").value = "10,150,000";
+
+    $("entryRatePct").value = 2.63;
+    $("termYears").value = 30;
+    $("surrRatePct").value = 3.17;
+
+    $("surrChargeOverridePct").value = "";
+    $("extraAdjPct").value = 0.0;
+
+    if ($("surrFx")) $("surrFx").value = 155.00;
+    if ($("entryFx")) $("entryFx").value = "155.00";
+
+    /* ✅① 契約日＝今日、基準日＝契約日の3年後-1日 */
+    const today = new Date();
+    const contract = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const base = new Date(contract.getFullYear() + 3, contract.getMonth(), contract.getDate() - 1);
+    $("contractDate").valueAsDate = contract;
+    $("baseDate").valueAsDate = base;
+
+    document.querySelectorAll(".money-input").forEach(formatMoneyInput);
+
+    recalc();
+  }
+
+  $("recalc").addEventListener("click", recalc);
+  $("fillSample").addEventListener("click", fillSample);
+  $("todayBase").addEventListener("click", () => {
+    $("baseDate").valueAsDate = new Date();
+    recalc();
+  });
+
+  $("btnJPY").addEventListener("click", () => setCurrency("JPY"));
+  $("btnUSD").addEventListener("click", () => setCurrency("USD"));
+
+  document.querySelectorAll("input,select").forEach(el => el.addEventListener("input", recalc));
+  document.querySelectorAll("input,select").forEach(el => el.addEventListener("change", recalc));
+
+  document.querySelectorAll(".money-input").forEach(el => {
+    el.addEventListener("blur", () => {
+      formatMoneyInput(el);
+      recalc();
+    });
+    el.addEventListener("input", () => {
+      el.value = el.value.replace(/[^\d,]/g, "");
+    });
+  });
+
+  fillSample();
+</script>
+</body>
+</html>
